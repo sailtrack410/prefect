@@ -342,6 +342,10 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
                 if "Retry-After" in response.headers:
                     retry_seconds = _parse_retry_after(response.headers["Retry-After"])
 
+            # We ran out of retries, so there is no further attempt to wait for
+            if try_count > PREFECT_CLIENT_MAX_RETRIES.value():
+                break
+
             retry_after_from_header = retry_seconds is not None
 
             # Use an exponential back-off if not set in a header
@@ -652,6 +656,10 @@ class PrefectHttpxSyncClient(httpx.Client):
 
                 if "Retry-After" in response.headers:
                     retry_seconds = _parse_retry_after(response.headers["Retry-After"])
+
+            # We ran out of retries, so there is no further attempt to wait for
+            if try_count > PREFECT_CLIENT_MAX_RETRIES.value():
+                break
 
             retry_after_from_header = retry_seconds is not None
 

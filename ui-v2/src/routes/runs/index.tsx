@@ -49,6 +49,7 @@ import { RouteErrorState } from "@/components/ui/route-error-state";
 import { useLocalStorage } from "@/hooks/use-local-storage";
 import { usePageTitle } from "@/hooks/use-page-title";
 import { useRunsFilters } from "@/hooks/use-runs-filters";
+import { useRetainedQueryError } from "./-use-retained-query-error";
 
 export const searchParams = z.object({
 	tab: z.enum(["flow-runs", "task-runs"]).optional().default("flow-runs"),
@@ -464,9 +465,29 @@ export const Route = createFileRoute("/runs/")({
 
 		// Use useQuery for paginated flow runs to leverage placeholderData: keepPreviousData
 		// This prevents the page from suspending when search/filter changes
-		const { data: flowRunsPage } = useQuery(
+		const {
+			data: flowRunsPage,
+			error: flowRunsQueryError,
+			isError: isFlowRunsQueryError,
+			isSuccess: isFlowRunsQuerySuccess,
+			refetch: refetchFlowRuns,
+		} = useQuery(
 			buildPaginateFlowRunsQuery(buildPaginationBody(search), 30_000),
 		);
+		const currentFlowRunsError = useMemo(
+			() =>
+				isFlowRunsQueryError
+					? categorizeError(flowRunsQueryError, "Failed to load flow runs")
+					: undefined,
+			[flowRunsQueryError, isFlowRunsQueryError],
+		);
+		const flowRunsError = useRetainedQueryError(
+			currentFlowRunsError,
+			isFlowRunsQuerySuccess,
+		);
+		const onRetryFlowRuns = useCallback(() => {
+			void refetchFlowRuns();
+		}, [refetchFlowRuns]);
 
 		// Use useQuery for paginated task runs to leverage placeholderData: keepPreviousData
 		const { data: taskRunsPage } = useQuery(
@@ -578,6 +599,8 @@ export const Route = createFileRoute("/runs/")({
 				hasAnyFlowRuns={(flowRunsCountAll ?? 0) > 0}
 				hasAnyTaskRuns={(taskRunsCountAll ?? 0) > 0}
 				flowRuns={flowRuns}
+				flowRunsError={flowRunsError}
+				onRetryFlowRuns={onRetryFlowRuns}
 				flowRunsPages={flowRunsPage?.pages ?? 0}
 				pagination={pagination}
 				onPaginationChange={onPaginationChange}
@@ -666,14 +689,18 @@ export const Route = createFileRoute("/runs/")({
 		// Background async chain: prefetch task run counts for each flow run
 		// This prevents suspense when FlowRunCard renders
 		void (async () => {
-			const pageData = await context.queryClient.ensureQueryData(
-				buildPaginateFlowRunsQuery(deps.flowRunsDeps, 30_000),
-			);
-			const flowRunIds = pageData?.results?.map((run) => run.id) ?? [];
-			if (flowRunIds.length > 0) {
-				void context.queryClient.prefetchQuery(
-					buildGetFlowRunsTaskRunsCountQuery(flowRunIds),
+			try {
+				const pageData = await context.queryClient.ensureQueryData(
+					buildPaginateFlowRunsQuery(deps.flowRunsDeps, 30_000),
 				);
+				const flowRunIds = pageData?.results?.map((run) => run.id) ?? [];
+				if (flowRunIds.length > 0) {
+					void context.queryClient.prefetchQuery(
+						buildGetFlowRunsTaskRunsCountQuery(flowRunIds),
+					);
+				}
+			} catch {
+				// The route query displays load failures and lets users retry.
 			}
 		})();
 	},

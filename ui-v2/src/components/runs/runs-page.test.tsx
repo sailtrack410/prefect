@@ -112,6 +112,61 @@ describe("Runs page", () => {
 		expect(historyStarts).not.toContain(undefined);
 	});
 
+	it("shows a retryable error instead of the no-match empty state when flow runs fail to load", async () => {
+		setupFlowRunsHandlers();
+		server.use(
+			http.post(buildApiUrl("/flow_runs/paginate"), () =>
+				HttpResponse.json({ detail: "Temporary error" }, { status: 500 }),
+			),
+		);
+
+		await renderRunsPage();
+
+		expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+		expect(
+			screen.queryByText("No flow runs match your filters"),
+		).not.toBeInTheDocument();
+	});
+
+	it("shows a retryable error instead of onboarding when flow runs fail to load on an empty account", async () => {
+		setupFlowRunsHandlers([]);
+		let attempts = 0;
+		let shouldSucceed = false;
+		server.use(
+			http.post(buildApiUrl("/flow_runs/paginate"), () => {
+				attempts += 1;
+				if (!shouldSucceed) {
+					return HttpResponse.json(
+						{ detail: "Temporary error" },
+						{ status: 500 },
+					);
+				}
+				return HttpResponse.json({
+					results: [],
+					count: 0,
+					pages: 0,
+					page: 1,
+					limit: 10,
+				});
+			}),
+		);
+		const user = userEvent.setup();
+
+		await renderRunsPage();
+
+		expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+		expect(
+			screen.queryByText("Run a task or flow to get started"),
+		).not.toBeInTheDocument();
+		const failedAttempts = attempts;
+		shouldSucceed = true;
+		await user.click(screen.getByRole("button", { name: "Retry" }));
+		expect(
+			await screen.findByText("Run a task or flow to get started"),
+		).toBeVisible();
+		expect(attempts).toBeGreaterThan(failedAttempts);
+	});
+
 	it("should render with empty state when no flow runs or task runs exist", async () => {
 		await renderRunsPage();
 		await waitFor(() => {

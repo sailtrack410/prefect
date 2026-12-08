@@ -23,6 +23,8 @@ from prefect_redis.messaging import (
     _deduplication_key,
     _dlq_key,
     _dlq_message_key,
+    _ephemeral_reader_key,
+    _ephemeral_readers_key,
     _stream_key,
     _trim_stream_to_lowest_delivered_id,
 )
@@ -615,6 +617,100 @@ async def test_ephemeral_subscription_trims_stream_without_consumer_groups(
     ]
     assert await redis.xinfo_groups("message-tests") == []
     assert await redis.xlen("message-tests") < 7
+
+
+async def test_trimming_preserves_entries_unread_by_ephemeral_subscriber(
+    redis: Redis, broker: str
+):
+    """A trim triggered by consumer groups must not delete entries an ephemeral
+    subscriber has not read yet."""
+    stream_name = "message-tests"
+
+    async with ephemeral_subscription(stream_name) as consumer_kwargs:
+        await redis.xadd(stream_name, {"data": "one", "attributes": "{}"})
+        await redis.xadd(stream_name, {"data": "two", "attributes": "{}"})
+
+        # A consumer group reads and acknowledges both entries, then trims
+        await redis.xgroup_create(stream_name, "group", id="0")
+        await redis.xreadgroup("group", "c", {stream_name: ">"}, noack=True)
+        await _trim_stream_to_lowest_delivered_id(stream_name)
+
+        messages = await redis.xread(
+            {stream_name: consumer_kwargs["starting_message_id"]}
+        )
+
+    assert [entry["data"] for _, entries in messages for _, entry in entries] == [
+        "one",
+        "two",
+    ]
+
+
+async def test_trimming_uses_ephemeral_reader_position(redis: Redis, broker: str):
+    """Entries already read by an ephemeral reader may be trimmed, but entries
+    after its recorded position must survive."""
+    stream_name = "message-tests"
+    await redis.xadd(stream_name, {"data": "old", "attributes": "{}"}, id="1000-1")
+    await redis.xadd(stream_name, {"data": "old", "attributes": "{}"}, id="1000-2")
+
+    async with ephemeral_subscription(stream_name) as consumer_kwargs:
+        assert consumer_kwargs["starting_message_id"] == "1000-2"
+        await redis.xadd(stream_name, {"data": "new", "attributes": "{}"}, id="1000-3")
+        await redis.xadd(stream_name, {"data": "new", "attributes": "{}"}, id="1000-4")
+
+        consumer = create_consumer(
+            **consumer_kwargs,
+            block=timedelta(milliseconds=50),
+            trim_every=timedelta(seconds=0),
+        )
+        captured_messages: list[Message] = []
+
+        async def handler(message: Message):
+            captured_messages.append(message)
+            raise StopConsumer(ack=True)
+
+        await consumer.run(handler)
+
+        await redis.xgroup_create(stream_name, "group", id="0")
+        await redis.xreadgroup("group", "c", {stream_name: ">"}, noack=True)
+        await _trim_stream_to_lowest_delivered_id(stream_name)
+
+        remaining = [message_id for message_id, _ in await redis.xrange(stream_name)]
+
+    assert [message.data for message in captured_messages] == ["new"]
+    assert remaining == ["1000-3", "1000-4"]
+
+
+async def test_ephemeral_subscription_unregisters_reader(redis: Redis, broker: str):
+    """The reader registration is removed when the subscription exits."""
+    stream_name = "message-tests"
+
+    async with ephemeral_subscription(stream_name) as consumer_kwargs:
+        assert await redis.smembers(_ephemeral_readers_key(stream_name)) == {
+            consumer_kwargs["name"]
+        }
+
+    assert await redis.smembers(_ephemeral_readers_key(stream_name)) == set()
+    assert not await redis.exists(
+        _ephemeral_reader_key(stream_name, consumer_kwargs["name"])
+    )
+
+
+async def test_trimming_prunes_expired_ephemeral_reader_registrations(
+    redis: Redis,
+):
+    """Registrations whose reader died before cleaning up are pruned by a trim."""
+    stream_name = "test-trim-expired-reader-stream"
+    await redis.xadd(stream_name, {"data": "test1"}, id="1000-1")
+    await redis.xadd(stream_name, {"data": "test2"}, id="1000-2")
+    await redis.sadd(_ephemeral_readers_key(stream_name), "crashed-reader")
+
+    await redis.xgroup_create(stream_name, "group", id="0")
+    await redis.xreadgroup("group", "c", {stream_name: ">"}, noack=True)
+    await _trim_stream_to_lowest_delivered_id(stream_name)
+
+    assert await redis.smembers(_ephemeral_readers_key(stream_name)) == set()
+    remaining = [message_id for message_id, _ in await redis.xrange(stream_name)]
+    assert remaining == ["1000-2"]
 
 
 @pytest.mark.parametrize("batch_size", [1, 5])
